@@ -249,6 +249,21 @@ public:
     bool isReadOnly() const noexcept                    { return readOnly; }
 
     //==============================================================================
+    /** Enables or disables soft (visual) word wrap.
+
+        When enabled, lines longer than the viewport flow onto subsequent visual rows
+        without inserting newline characters into the document. Word-aware: breaks at
+        whitespace where possible, falls back to char-break for unbroken sequences.
+        Disables horizontal scrolling while active.
+
+        Default: disabled (1 doc line = 1 visual row).
+    */
+    void setSoftWrapEnabled (bool shouldWrap);
+
+    /** Returns true if soft word wrap is enabled. */
+    bool isSoftWrapEnabled() const noexcept             { return softWrapEnabled; }
+
+    //==============================================================================
     /** Defines a syntax highlighting colour scheme */
     struct JUCE_API  ColourScheme
     {
@@ -423,6 +438,12 @@ private:
     int scrollbarThickness = 16, columnToTryToMaintain = -1;
     bool readOnly = false, useSpacesForTabs = true, showLineNumbers = false, shouldFollowDocumentChanges = false;
     double xOffset = 0;
+
+    // Soft-wrap state. firstWrapRowOnLine is the visual-row offset within
+    // firstLineOnScreen that sits at the top of the viewport (0 = whole line at top).
+    bool softWrapEnabled = false;
+    int firstWrapRowOnLine = 0;
+    int wrapColumns = 0;
     CodeDocument::Position caretPos, selectionStart, selectionEnd;
 
     std::unique_ptr<CaretComponent> caret;
@@ -479,6 +500,20 @@ private:
 
     int indexToColumn (int line, int index) const noexcept;
     int columnToIndex (int line, int column) const noexcept;
+
+    // Soft-wrap helpers. When wrap is off, all lines have a single visual row
+    // and these collapse to the trivial mapping.
+    int getNumWrapRowsForLine (int docLine) const;
+    int getWrapRowForIndex (int docLine, int indexInLine) const;
+    int getColumnInRowForIndex (int docLine, int indexInLine) const;
+    int getIndexForRowAndColumn (int docLine, int wrapRow, int columnInRow) const;
+    int getVisualRowOffsetFromTop (int docLine, int wrapRow) const;
+    void resolveVisualRowToDocPos (int visualRowFromTop, int& outDocLine, int& outWrapRow) const;
+    int countVisualRowsBefore (int docLineExclusive) const;
+    int totalVisualRows() const;
+    void recomputeWrapColumns();
+    void invalidateWrapCache();
+    mutable Array<int> wrapRowCountCache; // -1 = uncached; index = doc line
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CodeEditorComponent)
 };

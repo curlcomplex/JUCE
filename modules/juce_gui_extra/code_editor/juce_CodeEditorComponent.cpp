@@ -132,11 +132,23 @@ class CodeEditorComponent::CodeEditorLine
 public:
     CodeEditorLine() noexcept {}
 
+    struct WrapSegment
+    {
+        int columnStart;  // inclusive, post-tab-expansion
+        int columnEnd;    // exclusive
+
+        bool operator== (const WrapSegment& other) const noexcept
+        {
+            return columnStart == other.columnStart && columnEnd == other.columnEnd;
+        }
+    };
+
     bool update (CodeDocument& codeDoc, int lineNum,
                  CodeDocument::Iterator& source,
                  CodeTokeniser* tokeniser, const int tabSpaces,
                  const CodeDocument::Position& selStart,
-                 const CodeDocument::Position& selEnd)
+                 const CodeDocument::Position& selEnd,
+                 int wrapColumnsAvailable)
     {
         Array<SyntaxToken> newTokens;
         newTokens.ensureStorageAllocated (8);
@@ -169,59 +181,161 @@ public:
                                              line, tabSpaces);
         }
 
+        Array<WrapSegment> newSegments;
+        computeWrapSegments (newTokens, wrapColumnsAvailable, newSegments);
+
+        bool segmentsChanged = (newSegments != wrapSegments);
+
         if (newHighlightStart != highlightColumnStart || newHighlightEnd != highlightColumnEnd)
         {
             highlightColumnStart = newHighlightStart;
             highlightColumnEnd = newHighlightEnd;
         }
-        else if (tokens == newTokens)
+        else if (tokens == newTokens && ! segmentsChanged)
         {
             return false;
         }
 
         tokens.swapWith (newTokens);
+        wrapSegments.swapWith (newSegments);
         return true;
     }
 
-    Optional<Rectangle<float>> getHighlightArea (float x, int y, int lineH, float characterWidth) const
+    int getNumWrapRows() const noexcept
+    {
+        return jmax (1, wrapSegments.size());
+    }
+
+    int getWrapRowForColumn (int column) const noexcept
+    {
+        for (int i = wrapSegments.size(); --i >= 0;)
+            if (column >= wrapSegments.getReference (i).columnStart)
+                return i;
+
+        return 0;
+    }
+
+    int getColumnStartForRow (int row) const noexcept
+    {
+        if (wrapSegments.isEmpty()) return 0;
+        return wrapSegments.getReference (jlimit (0, wrapSegments.size() - 1, row)).columnStart;
+    }
+
+    int getColumnEndForRow (int row) const noexcept
+    {
+        if (wrapSegments.isEmpty()) return 0;
+        return wrapSegments.getReference (jlimit (0, wrapSegments.size() - 1, row)).columnEnd;
+    }
+
+    RectangleList<float> getHighlightArea (float x, int y, int lineH, float characterWidth) const
     {
         return getHighlightArea (x, y, lineH, characterWidth, { highlightColumnStart, highlightColumnEnd });
     }
 
-    Optional<Rectangle<float>> getHighlightArea (float x,
-                                                 int y,
-                                                 int lineH,
-                                                 float characterWidth,
-                                                 Range<int> highlightColumns) const
+    RectangleList<float> getHighlightArea (float x,
+                                           int y,
+                                           int lineH,
+                                           float characterWidth,
+                                           Range<int> highlightColumns) const
     {
+        RectangleList<float> result;
+
         if (highlightColumns.isEmpty())
-            return {};
+            return result;
 
-        return Rectangle<float> (x + (float) highlightColumns.getStart() * characterWidth - 1.0f, (float) y - 0.5f,
-                                 (float) (highlightColumns.getEnd() - highlightColumns.getStart()) * characterWidth + 1.5f, (float) lineH + 1.0f);
+        const int numRows = getNumWrapRows();
 
+        for (int row = 0; row < numRows; ++row)
+        {
+            const int rowStart = wrapSegments.isEmpty() ? 0 : wrapSegments.getReference (row).columnStart;
+            const int rowEnd   = wrapSegments.isEmpty() ? std::numeric_limits<int>::max()
+                                                        : wrapSegments.getReference (row).columnEnd;
+
+            const int hStart = jmax (highlightColumns.getStart(), rowStart);
+            const int hEnd   = jmin (highlightColumns.getEnd(),   rowEnd);
+
+            if (hEnd <= hStart) continue;
+
+            const float rowY = (float) y + (float) row * (float) lineH;
+            const float startX = x + (float) (hStart - rowStart) * characterWidth - 1.0f;
+            const float widthPx = (float) (hEnd - hStart) * characterWidth + 1.5f;
+
+            result.add ({ startX, rowY - 0.5f, widthPx, (float) lineH + 1.0f });
+        }
+
+        return result;
     }
 
     void draw (CodeEditorComponent& owner, Graphics& g, const Font& fontToUse,
                const float rightClip, const float x, const int y,
                const int lineH, const float characterWidth) const
     {
-        AttributedString as;
-        as.setJustification (Justification::centredLeft);
+        const int numRows = getNumWrapRows();
 
-        int column = 0;
-
-        for (auto& token : tokens)
+        if (numRows == 1 && wrapSegments.isEmpty())
         {
-            const float tokenX = x + (float) column * characterWidth;
-            if (tokenX > rightClip)
-                break;
+            // No wrap mode — original fast path.
+            AttributedString as;
+            as.setJustification (Justification::centredLeft);
 
-            as.append (token.text.initialSectionNotContaining ("\r\n"), fontToUse, owner.getColourForTokenType (token.tokenType));
-            column += token.length;
+            int column = 0;
+
+            for (auto& token : tokens)
+            {
+                const float tokenX = x + (float) column * characterWidth;
+                if (tokenX > rightClip)
+                    break;
+
+                as.append (token.text.initialSectionNotContaining ("\r\n"), fontToUse, owner.getColourForTokenType (token.tokenType));
+                column += token.length;
+            }
+
+            as.draw (g, { x, (float) y, (float) column * characterWidth + 10.0f, (float) lineH });
+            return;
         }
 
-        as.draw (g, { x, (float) y, (float) column * characterWidth + 10.0f, (float) lineH });
+        for (int row = 0; row < numRows; ++row)
+        {
+            const auto& seg = wrapSegments.getReference (row);
+            AttributedString as;
+            as.setJustification (Justification::centredLeft);
+
+            int column = 0;
+            int rowDrawColumn = 0;
+
+            for (auto& token : tokens)
+            {
+                const int tokenStart = column;
+                const int tokenEnd   = column + token.length;
+
+                // Intersect [tokenStart, tokenEnd) with [seg.columnStart, seg.columnEnd).
+                const int sliceFrom = jmax (tokenStart, seg.columnStart);
+                const int sliceTo   = jmin (tokenEnd,   seg.columnEnd);
+
+                if (sliceTo > sliceFrom)
+                {
+                    auto cleanText = token.text.initialSectionNotContaining ("\r\n");
+                    const int startInToken = sliceFrom - tokenStart;
+                    const int lenInToken   = sliceTo - sliceFrom;
+
+                    if (startInToken < cleanText.length())
+                    {
+                        as.append (cleanText.substring (startInToken,
+                                                        jmin (cleanText.length(), startInToken + lenInToken)),
+                                   fontToUse, owner.getColourForTokenType (token.tokenType));
+                        rowDrawColumn += lenInToken;
+                    }
+                }
+
+                column = tokenEnd;
+
+                if (column >= seg.columnEnd)
+                    break;
+            }
+
+            const float rowY = (float) y + (float) row * (float) lineH;
+            as.draw (g, { x, rowY, (float) rowDrawColumn * characterWidth + 10.0f, (float) lineH });
+        }
     }
 
 private:
@@ -244,7 +358,71 @@ private:
     };
 
     Array<SyntaxToken> tokens;
+    Array<WrapSegment> wrapSegments;  // empty = wrap off (single visual row)
     int highlightColumnStart = 0, highlightColumnEnd = 0;
+
+    static void computeWrapSegments (const Array<SyntaxToken>& toks,
+                                     int wrapColumnsAvailable,
+                                     Array<WrapSegment>& out)
+    {
+        out.clearQuick();
+
+        // Wrap off → leave segments empty (single-row mode).
+        if (wrapColumnsAvailable <= 0)
+            return;
+
+        // Total columns post-tab-expansion.
+        int totalColumns = 0;
+        for (auto& t : toks)
+            totalColumns += t.length;
+
+        // No wrap needed → empty (single-row).
+        if (totalColumns <= wrapColumnsAvailable)
+            return;
+
+        // Build a flat string of the line for whitespace-search; tabs are already
+        // expanded to spaces in `toks`. We work in column space directly.
+        String flat;
+        flat.preallocateBytes ((size_t) totalColumns);
+        for (auto& t : toks)
+            flat += t.text.initialSectionNotContaining ("\r\n");
+
+        const int len = flat.length();
+        int segStart = 0;
+
+        while (segStart < len)
+        {
+            int hardEnd = jmin (len, segStart + wrapColumnsAvailable);
+
+            if (hardEnd >= len)
+            {
+                out.add ({ segStart, len });
+                break;
+            }
+
+            // Walk back from hardEnd to the last whitespace boundary in this window.
+            int breakAt = -1;
+            auto cp = flat.getCharPointer() + segStart;
+            for (int i = (hardEnd - segStart) - 1; i >= 0; --i)
+            {
+                if (CharacterFunctions::isWhitespace (cp[i]))
+                {
+                    breakAt = segStart + i + 1; // break AFTER the whitespace
+                    break;
+                }
+            }
+
+            if (breakAt <= segStart)
+                breakAt = hardEnd; // char-break fallback
+
+            out.add ({ segStart, breakAt });
+            segStart = breakAt;
+        }
+
+        // Final guard: if for any reason we produced 0 segments, emit one.
+        if (out.isEmpty())
+            out.add ({ 0, totalColumns });
+    }
 
     static void createTokens (int startPosition, const String& lineText,
                               CodeDocument::Iterator& source,
@@ -406,21 +584,42 @@ public:
         g.fillAll (editor.findColour (CodeEditorComponent::backgroundColourId)
                     .overlaidWith (editor.findColour (lineNumberBackgroundId)));
 
-        auto clip = g.getClipBounds();
         const int lineH = editor.lineHeight;
         const float lineHeightFloat = (float) lineH;
-        const int firstLineToDraw = jmax (0, clip.getY() / lineH);
-        const int lastLineToDraw = jmin (editor.lines.size(), clip.getBottom() / lineH + 1,
-                                         lastNumLines - editor.firstLineOnScreen);
 
         auto lineNumberFont = editor.getFont().withHeight (jmin (13.0f, lineHeightFloat * 0.8f));
         auto w = (float) getWidth() - 2.0f;
         GlyphArrangement ga;
 
-        for (int i = firstLineToDraw; i < lastLineToDraw; ++i)
-            ga.addFittedText (lineNumberFont, String (editor.firstLineOnScreen + i + 1),
-                              0, (float) (lineH * i), w, lineHeightFloat,
-                              Justification::centredRight, 1, 0.2f);
+        if (editor.softWrapEnabled)
+        {
+            int yCursor = -editor.firstWrapRowOnLine * lineH;
+            for (int i = 0; i < editor.lines.size(); ++i)
+            {
+                const int absLine = editor.firstLineOnScreen + i;
+                if (absLine >= lastNumLines) break;
+
+                // Line number on first wrap row only.
+                ga.addFittedText (lineNumberFont, String (absLine + 1),
+                                  0, (float) yCursor, w, lineHeightFloat,
+                                  Justification::centredRight, 1, 0.2f);
+
+                yCursor += editor.lines.getUnchecked (i)->getNumWrapRows() * lineH;
+                if (yCursor > getHeight()) break;
+            }
+        }
+        else
+        {
+            auto clip = g.getClipBounds();
+            const int firstLineToDraw = jmax (0, clip.getY() / lineH);
+            const int lastLineToDraw = jmin (editor.lines.size(), clip.getBottom() / lineH + 1,
+                                             lastNumLines - editor.firstLineOnScreen);
+
+            for (int i = firstLineToDraw; i < lastLineToDraw; ++i)
+                ga.addFittedText (lineNumberFont, String (editor.firstLineOnScreen + i + 1),
+                                  0, (float) (lineH * i), w, lineHeightFloat,
+                                  Justification::centredRight, 1, 0.2f);
+        }
 
         g.setColour (editor.findColour (lineNumberTextId));
         ga.draw (g);
@@ -554,8 +753,11 @@ void CodeEditorComponent::setReadOnly (bool b) noexcept
 void CodeEditorComponent::resized()
 {
     auto visibleWidth = getWidth() - scrollbarThickness - getGutterSize();
-    linesOnScreen   = jmax (1, (getHeight() - scrollbarThickness) / lineHeight);
+    const int hScrollbarHeight = softWrapEnabled ? 0 : scrollbarThickness;
+    linesOnScreen   = jmax (1, (getHeight() - hScrollbarHeight) / lineHeight);
     columnsOnScreen = jmax (1, (int) ((float) visibleWidth / charWidth));
+    recomputeWrapColumns();
+    invalidateWrapCache();
     lines.clear();
     rebuildLineTokens();
     updateCaretPosition();
@@ -564,10 +766,11 @@ void CodeEditorComponent::resized()
         gutter->setBounds (0, 0, getGutterSize() - 2, getHeight());
 
     verticalScrollBar.setBounds (getWidth() - scrollbarThickness, 0,
-                                 scrollbarThickness, getHeight() - scrollbarThickness);
+                                 scrollbarThickness, getHeight() - hScrollbarHeight);
 
     horizontalScrollBar.setBounds (getGutterSize(), getHeight() - scrollbarThickness,
                                    visibleWidth, scrollbarThickness);
+    horizontalScrollBar.setVisible (! softWrapEnabled);
     updateScrollBars();
 }
 
@@ -583,25 +786,49 @@ void CodeEditorComponent::paint (Graphics& g)
 
     g.setFont (font);
 
-    const auto clip = g.getClipBounds();
-    const auto firstLineToDraw = jmax (0, clip.getY() / lineHeight);
-    const auto lastLineToDraw  = jmin (lines.size(), clip.getBottom() / lineHeight + 1);
     const auto x = (float) (gutterSize - xOffset * charWidth);
-    const auto rightClip = (float) clip.getRight();
+    const auto rightClip = (float) g.getClipBounds().getRight();
+
+    // Compute Y for each cached line based on accumulated visual rows above it.
+    // lines[0] starts at y = -firstWrapRowOnLine * lineHeight (so we can scroll
+    // partway through a wrapped line).
+    int yCursor = -firstWrapRowOnLine * lineHeight;
 
     {
         RectangleList<float> highlightArea;
 
-        for (int i = firstLineToDraw; i < lastLineToDraw; ++i)
-            if (const auto area = lines.getUnchecked (i)->getHighlightArea (x, lineHeight * i, lineHeight, charWidth))
-                highlightArea.add (*area);
+        for (int i = 0; i < lines.size(); ++i)
+        {
+            const auto* line = lines.getUnchecked (i);
+            const int rows = line->getNumWrapRows();
+            const int lineYTop = yCursor;
+            const int lineYBot = yCursor + rows * lineHeight;
+
+            if (lineYBot >= 0 && lineYTop <= getHeight())
+                highlightArea.add (line->getHighlightArea (x, lineYTop, lineHeight, charWidth));
+
+            yCursor = lineYBot;
+            if (yCursor > getHeight()) break;
+        }
 
         g.setColour (findColour (CodeEditorComponent::highlightColourId));
         g.fillRectList (highlightArea);
     }
 
-    for (int i = firstLineToDraw; i < lastLineToDraw; ++i)
-        lines.getUnchecked (i)->draw (*this, g, font, rightClip, x, lineHeight * i, lineHeight, charWidth);
+    yCursor = -firstWrapRowOnLine * lineHeight;
+    for (int i = 0; i < lines.size(); ++i)
+    {
+        auto* line = lines.getUnchecked (i);
+        const int rows = line->getNumWrapRows();
+        const int lineYTop = yCursor;
+        const int lineYBot = yCursor + rows * lineHeight;
+
+        if (lineYBot >= 0 && lineYTop <= getHeight())
+            line->draw (*this, g, font, rightClip, x, lineYTop, lineHeight, charWidth);
+
+        yCursor = lineYBot;
+        if (yCursor > getHeight()) break;
+    }
 }
 
 void CodeEditorComponent::setScrollbarThickness (const int thickness)
@@ -622,7 +849,23 @@ void CodeEditorComponent::rebuildLineTokens()
 {
     pimpl->cancelPendingUpdate();
 
-    auto numNeeded = linesOnScreen + 1;
+    int numNeeded = linesOnScreen + 1;
+
+    if (softWrapEnabled)
+    {
+        // Walk doc-lines from firstLineOnScreen, stop when accumulated visual rows
+        // (minus firstWrapRowOnLine for the top one) cover the viewport.
+        const int target = linesOnScreen + firstWrapRowOnLine + 1;
+        int rows = 0;
+        int count = 0;
+        for (int line = firstLineOnScreen; line < document.getNumLines() && rows < target; ++line)
+        {
+            rows += getNumWrapRowsForLine (line);
+            ++count;
+        }
+        numNeeded = jmax (1, count);
+    }
+
     auto minLineToRepaint = numNeeded;
     int maxLineToRepaint = 0;
 
@@ -645,7 +888,8 @@ void CodeEditorComponent::rebuildLineTokens()
     for (int i = 0; i < numNeeded; ++i)
     {
         if (lines.getUnchecked (i)->update (document, firstLineOnScreen + i, source, codeTokeniser,
-                                           spacesPerTab, selectionStart, selectionEnd))
+                                           spacesPerTab, selectionStart, selectionEnd,
+                                           softWrapEnabled ? wrapColumns : 0))
         {
             minLineToRepaint = jmin (minLineToRepaint, i);
             maxLineToRepaint = jmax (maxLineToRepaint, i);
@@ -664,6 +908,9 @@ void CodeEditorComponent::codeDocumentChanged (const int startIndex, const int e
 {
     const CodeDocument::Position affectedTextStart (document, startIndex);
     const CodeDocument::Position affectedTextEnd (document, endIndex);
+
+    if (softWrapEnabled)
+        invalidateWrapCache();
 
     retokenise (startIndex, endIndex);
 
@@ -775,15 +1022,52 @@ void CodeEditorComponent::deselectAll()
 
 void CodeEditorComponent::updateScrollBars()
 {
-    verticalScrollBar.setRangeLimits (0, jmax (document.getNumLines(), firstLineOnScreen + linesOnScreen));
-    verticalScrollBar.setCurrentRange (firstLineOnScreen, linesOnScreen);
+    if (softWrapEnabled)
+    {
+        const int total = totalVisualRows();
+        const int currentTopVisualRow = countVisualRowsBefore (firstLineOnScreen) + firstWrapRowOnLine;
+        verticalScrollBar.setRangeLimits (0, jmax (total, currentTopVisualRow + linesOnScreen));
+        verticalScrollBar.setCurrentRange (currentTopVisualRow, linesOnScreen);
 
-    horizontalScrollBar.setRangeLimits (0, jmax ((double) document.getMaximumLineLength(), xOffset + columnsOnScreen));
-    horizontalScrollBar.setCurrentRange (xOffset, columnsOnScreen);
+        horizontalScrollBar.setRangeLimits (0, columnsOnScreen);
+        horizontalScrollBar.setCurrentRange (0, columnsOnScreen);
+    }
+    else
+    {
+        verticalScrollBar.setRangeLimits (0, jmax (document.getNumLines(), firstLineOnScreen + linesOnScreen));
+        verticalScrollBar.setCurrentRange (firstLineOnScreen, linesOnScreen);
+
+        horizontalScrollBar.setRangeLimits (0, jmax ((double) document.getMaximumLineLength(), xOffset + columnsOnScreen));
+        horizontalScrollBar.setCurrentRange (xOffset, columnsOnScreen);
+    }
 }
 
 void CodeEditorComponent::scrollToLineInternal (int newFirstLineOnScreen)
 {
+    if (softWrapEnabled)
+    {
+        // newFirstLineOnScreen is interpreted as a visual row index from doc-start.
+        const int totalVis = totalVisualRows();
+        const int targetVisualRow = jlimit (0, jmax (0, totalVis - 1), newFirstLineOnScreen);
+
+        int newDocLine = 0, newWrapRow = 0;
+        resolveVisualRowToDocPos (targetVisualRow, newDocLine, newWrapRow);
+
+        if (newDocLine != firstLineOnScreen || newWrapRow != firstWrapRowOnLine)
+        {
+            firstLineOnScreen = newDocLine;
+            firstWrapRowOnLine = newWrapRow;
+            updateCaretPosition();
+
+            updateCachedIterators (firstLineOnScreen);
+            rebuildLineTokensAsync();
+            pimpl->handleUpdateNowIfNeeded();
+
+            editorViewportPositionChanged();
+        }
+        return;
+    }
+
     newFirstLineOnScreen = jlimit (0, jmax (0, document.getNumLines() - 1),
                                    newFirstLineOnScreen);
 
@@ -826,11 +1110,31 @@ void CodeEditorComponent::scrollToColumn (int newFirstColumnOnScreen)
 
 void CodeEditorComponent::scrollBy (int deltaLines)
 {
+    if (softWrapEnabled)
+    {
+        const int currentTopVis = countVisualRowsBefore (firstLineOnScreen) + firstWrapRowOnLine;
+        scrollToLine (currentTopVis + deltaLines);
+        return;
+    }
     scrollToLine (firstLineOnScreen + deltaLines);
 }
 
 void CodeEditorComponent::scrollToKeepLinesOnScreen (Range<int> rangeToShow)
 {
+    if (softWrapEnabled)
+    {
+        // rangeToShow is in doc-line space; project onto visual rows.
+        const int caretLine = rangeToShow.getStart();
+        const int caretVisualRow = countVisualRowsBefore (caretLine);
+        const int currentTopVis  = countVisualRowsBefore (firstLineOnScreen) + firstWrapRowOnLine;
+
+        if (caretVisualRow < currentTopVis)
+            scrollBy (caretVisualRow - currentTopVis);
+        else if (caretVisualRow >= currentTopVis + linesOnScreen)
+            scrollBy (caretVisualRow - (currentTopVis + linesOnScreen - 1));
+        return;
+    }
+
     if (rangeToShow.getStart() < firstLineOnScreen)
         scrollBy (rangeToShow.getStart() - firstLineOnScreen);
     else if (rangeToShow.getEnd() >= firstLineOnScreen + linesOnScreen)
@@ -842,6 +1146,20 @@ void CodeEditorComponent::scrollToKeepCaretOnScreen()
     if (getWidth() > 0 && getHeight() > 0)
     {
         auto caretLine = caretPos.getLineNumber();
+
+        if (softWrapEnabled)
+        {
+            const int caretWrapRow = getWrapRowForIndex (caretLine, caretPos.getIndexInLine());
+            const int caretVisualRow = countVisualRowsBefore (caretLine) + caretWrapRow;
+            const int currentTopVis  = countVisualRowsBefore (firstLineOnScreen) + firstWrapRowOnLine;
+
+            if (caretVisualRow < currentTopVis)
+                scrollBy (caretVisualRow - currentTopVis);
+            else if (caretVisualRow >= currentTopVis + linesOnScreen)
+                scrollBy (caretVisualRow - (currentTopVis + linesOnScreen - 1));
+            return;
+        }
+
         scrollToKeepLinesOnScreen ({ caretLine, caretLine });
 
         auto column = indexToColumn (caretPos.getLineNumber(), caretPos.getIndexInLine());
@@ -855,6 +1173,19 @@ void CodeEditorComponent::scrollToKeepCaretOnScreen()
 
 Rectangle<int> CodeEditorComponent::getCharacterBounds (const CodeDocument::Position& pos) const
 {
+    if (softWrapEnabled)
+    {
+        const int docLine = pos.getLineNumber();
+        const int wrapRow = getWrapRowForIndex (docLine, pos.getIndexInLine());
+        const int colInRow = getColumnInRowForIndex (docLine, pos.getIndexInLine());
+        const int visualRow = getVisualRowOffsetFromTop (docLine, wrapRow);
+
+        return { roundToInt ((float) getGutterSize() + (float) colInRow * charWidth),
+                 visualRow * lineHeight,
+                 roundToInt (charWidth),
+                 lineHeight };
+    }
+
     return { roundToInt ((getGutterSize() - xOffset * charWidth) + (float) indexToColumn (pos.getLineNumber(), pos.getIndexInLine()) * charWidth),
              (pos.getLineNumber() - firstLineOnScreen) * lineHeight,
              roundToInt (charWidth),
@@ -863,6 +1194,22 @@ Rectangle<int> CodeEditorComponent::getCharacterBounds (const CodeDocument::Posi
 
 CodeDocument::Position CodeEditorComponent::getPositionAt (int x, int y) const
 {
+    if (softWrapEnabled)
+    {
+        const int visualRow = y / lineHeight;
+        // Compose: visualRow is offset from viewport top. firstWrapRowOnLine
+        // means lines[0] starts visually at -firstWrapRowOnLine.
+        const int rowsFromDocStart = countVisualRowsBefore (firstLineOnScreen) + firstWrapRowOnLine + visualRow;
+
+        int docLine = 0, wrapRow = 0;
+        resolveVisualRowToDocPos (rowsFromDocStart, docLine, wrapRow);
+
+        const int colInRow = jmax (0, roundToInt ((x - (float) getGutterSize()) / charWidth));
+        const int index = getIndexForRowAndColumn (docLine, wrapRow, colInRow);
+
+        return CodeDocument::Position (document, docLine, index);
+    }
+
     const int line = y / lineHeight + firstLineOnScreen;
     const int column = roundToInt ((x - (getGutterSize() - xOffset * charWidth)) / charWidth);
     const int index = columnToIndex (line, column);
@@ -892,10 +1239,34 @@ RectangleList<int> CodeEditorComponent::getTextBounds (Range<int> textRange) con
         const CodeDocument::Position lineEnd { document, line, line == endPosition.getLineNumber() ? endPosition.getIndexInLine()
                                                                                                    : document.getLine (line).length() };
 
-        const auto startPos = getCharacterBounds (lineStart).getTopLeft();
-        const auto endPos   = getCharacterBounds (lineEnd)  .getTopLeft();
+        if (softWrapEnabled)
+        {
+            // For each wrap row spanned, emit a rect.
+            const int startRow = getWrapRowForIndex (line, lineStart.getIndexInLine());
+            const int endRow   = getWrapRowForIndex (line, lineEnd.getIndexInLine());
 
-        localRects.add (startPos.x, startPos.y, jmax (1, endPos.x - startPos.x), getLineHeight());
+            for (int row = startRow; row <= endRow; ++row)
+            {
+                const int visualRow = getVisualRowOffsetFromTop (line, row);
+                const int y = visualRow * lineHeight;
+
+                const int xStart = (row == startRow)
+                                       ? roundToInt ((float) getGutterSize() + (float) getColumnInRowForIndex (line, lineStart.getIndexInLine()) * charWidth)
+                                       : getGutterSize();
+                const int xEnd   = (row == endRow)
+                                       ? roundToInt ((float) getGutterSize() + (float) getColumnInRowForIndex (line, lineEnd.getIndexInLine()) * charWidth)
+                                       : roundToInt ((float) getGutterSize() + (float) wrapColumns * charWidth);
+
+                localRects.add (xStart, y, jmax (1, xEnd - xStart), getLineHeight());
+            }
+        }
+        else
+        {
+            const auto startPos = getCharacterBounds (lineStart).getTopLeft();
+            const auto endPos   = getCharacterBounds (lineEnd)  .getTopLeft();
+
+            localRects.add (startPos.x, startPos.y, jmax (1, endPos.x - startPos.x), getLineHeight());
+        }
     }
 
     return localRects;
@@ -1113,6 +1484,65 @@ bool CodeEditorComponent::moveCaretRight (const bool moveInWholeWordSteps, const
 void CodeEditorComponent::moveLineDelta (const int delta, const bool selecting)
 {
     CodeDocument::Position pos (caretPos);
+
+    if (softWrapEnabled)
+    {
+        const int curLine = pos.getLineNumber();
+        const int curWrapRow = getWrapRowForIndex (curLine, pos.getIndexInLine());
+
+        if (columnToTryToMaintain < 0)
+            columnToTryToMaintain = getColumnInRowForIndex (curLine, pos.getIndexInLine());
+
+        // Walk |delta| visual rows in the requested direction.
+        int targetLine = curLine;
+        int targetWrapRow = curWrapRow;
+        int remaining = delta;
+
+        while (remaining > 0)
+        {
+            const int rowsInThis = getNumWrapRowsForLine (targetLine);
+            if (targetWrapRow + 1 < rowsInThis)
+            {
+                ++targetWrapRow;
+            }
+            else if (targetLine + 1 < document.getNumLines())
+            {
+                ++targetLine;
+                targetWrapRow = 0;
+            }
+            else
+            {
+                break;
+            }
+            --remaining;
+        }
+        while (remaining < 0)
+        {
+            if (targetWrapRow > 0)
+            {
+                --targetWrapRow;
+            }
+            else if (targetLine > 0)
+            {
+                --targetLine;
+                targetWrapRow = jmax (0, getNumWrapRowsForLine (targetLine) - 1);
+            }
+            else
+            {
+                break;
+            }
+            ++remaining;
+        }
+
+        const int newIndex = getIndexForRowAndColumn (targetLine, targetWrapRow, columnToTryToMaintain);
+        pos.setLineAndIndex (targetLine, newIndex);
+
+        auto colToMaintain = columnToTryToMaintain;
+        moveCaretTo (pos, selecting);
+        columnToTryToMaintain = colToMaintain;
+        return;
+    }
+
     auto newLineNum = pos.getLineNumber() + delta;
 
     if (columnToTryToMaintain < 0)
@@ -1690,6 +2120,376 @@ int CodeEditorComponent::columnToIndex (int lineNum, int column) const noexcept
     }
 
     return i;
+}
+
+//==============================================================================
+void CodeEditorComponent::setSoftWrapEnabled (bool shouldWrap)
+{
+    if (softWrapEnabled == shouldWrap)
+        return;
+
+    softWrapEnabled = shouldWrap;
+    firstWrapRowOnLine = 0;
+    invalidateWrapCache();
+    horizontalScrollBar.setVisible (! softWrapEnabled);
+    if (softWrapEnabled)
+        xOffset = 0;
+    resized();
+    rebuildLineTokensAsync();
+    updateScrollBars();
+    updateCaretPosition();
+}
+
+void CodeEditorComponent::recomputeWrapColumns()
+{
+    auto visibleWidth = getWidth() - scrollbarThickness - getGutterSize();
+    wrapColumns = jmax (1, (int) ((float) visibleWidth / charWidth));
+}
+
+void CodeEditorComponent::invalidateWrapCache()
+{
+    wrapRowCountCache.clearQuick();
+}
+
+int CodeEditorComponent::getNumWrapRowsForLine (int docLine) const
+{
+    if (! softWrapEnabled || wrapColumns <= 0)
+        return 1;
+
+    if (docLine < 0 || docLine >= document.getNumLines())
+        return 1;
+
+    if (wrapRowCountCache.size() != document.getNumLines())
+    {
+        wrapRowCountCache.resize (document.getNumLines());
+        for (auto& v : wrapRowCountCache)
+            v = -1;
+    }
+
+    if (wrapRowCountCache.getReference (docLine) >= 0)
+        return wrapRowCountCache.getReference (docLine);
+
+    // Compute by walking the line once.
+    auto line = document.getLine (docLine);
+    auto cp = line.getCharPointer();
+    int totalCols = 0;
+    while (! cp.isEmpty())
+    {
+        auto c = cp.getAndAdvance();
+        if (c == '\r' || c == '\n') break;
+        if (c == '\t') totalCols += spacesPerTab - (totalCols % spacesPerTab);
+        else            ++totalCols;
+    }
+
+    int rows;
+    if (totalCols <= wrapColumns)
+        rows = 1;
+    else
+        rows = (totalCols + wrapColumns - 1) / wrapColumns; // upper bound; word-aware may produce fewer or equal
+
+    // For accurate count, walk the segments. The estimate above is a UPPER BOUND
+    // when we use word-break. Compute precisely:
+    {
+        // Re-walk to find word-break segments.
+        cp = line.getCharPointer();
+        String flat;
+        flat.preallocateBytes ((size_t) totalCols);
+        int colCursor = 0;
+        while (! cp.isEmpty())
+        {
+            auto c = cp.getAndAdvance();
+            if (c == '\r' || c == '\n') break;
+            if (c == '\t')
+            {
+                int spaces = spacesPerTab - (colCursor % spacesPerTab);
+                for (int k = 0; k < spaces; ++k) flat += ' ';
+                colCursor += spaces;
+            }
+            else
+            {
+                flat += String::charToString (c);
+                ++colCursor;
+            }
+        }
+
+        const int len = flat.length();
+
+        if (len == 0 || len <= wrapColumns)
+        {
+            rows = 1;
+        }
+        else
+        {
+            int count = 0;
+            int segStart = 0;
+            while (segStart < len)
+            {
+                int hardEnd = jmin (len, segStart + wrapColumns);
+                if (hardEnd >= len) { ++count; break; }
+
+                int breakAt = -1;
+                auto fp = flat.getCharPointer() + segStart;
+                for (int i = (hardEnd - segStart) - 1; i >= 0; --i)
+                {
+                    if (CharacterFunctions::isWhitespace (fp[i]))
+                    {
+                        breakAt = segStart + i + 1;
+                        break;
+                    }
+                }
+                if (breakAt <= segStart) breakAt = hardEnd;
+                ++count;
+                segStart = breakAt;
+            }
+            rows = jmax (1, count);
+        }
+    }
+
+    wrapRowCountCache.getReference (docLine) = rows;
+    return rows;
+}
+
+int CodeEditorComponent::getWrapRowForIndex (int docLine, int indexInLine) const
+{
+    if (! softWrapEnabled || wrapColumns <= 0)
+        return 0;
+
+    if (docLine < 0 || docLine >= document.getNumLines())
+        return 0;
+
+    const int targetCol = indexToColumn (docLine, indexInLine);
+
+    // Walk the line in column space, replicating the wrap algorithm.
+    auto line = document.getLine (docLine);
+    String flat;
+    auto cp = line.getCharPointer();
+    int colCursor = 0;
+    while (! cp.isEmpty())
+    {
+        auto c = cp.getAndAdvance();
+        if (c == '\r' || c == '\n') break;
+        if (c == '\t')
+        {
+            int spaces = spacesPerTab - (colCursor % spacesPerTab);
+            for (int k = 0; k < spaces; ++k) flat += ' ';
+            colCursor += spaces;
+        }
+        else
+        {
+            flat += String::charToString (c);
+            ++colCursor;
+        }
+    }
+
+    const int len = flat.length();
+    if (len <= wrapColumns) return 0;
+
+    int row = 0;
+    int segStart = 0;
+    while (segStart < len)
+    {
+        int hardEnd = jmin (len, segStart + wrapColumns);
+        if (hardEnd >= len)
+            return row;
+
+        int breakAt = -1;
+        auto fp = flat.getCharPointer() + segStart;
+        for (int i = (hardEnd - segStart) - 1; i >= 0; --i)
+        {
+            if (CharacterFunctions::isWhitespace (fp[i]))
+            {
+                breakAt = segStart + i + 1;
+                break;
+            }
+        }
+        if (breakAt <= segStart) breakAt = hardEnd;
+
+        if (targetCol < breakAt)
+            return row;
+
+        ++row;
+        segStart = breakAt;
+    }
+
+    return row;
+}
+
+int CodeEditorComponent::getColumnInRowForIndex (int docLine, int indexInLine) const
+{
+    if (! softWrapEnabled || wrapColumns <= 0)
+        return indexToColumn (docLine, indexInLine);
+
+    const int targetCol = indexToColumn (docLine, indexInLine);
+    const int row = getWrapRowForIndex (docLine, indexInLine);
+
+    if (row == 0)
+        return targetCol;
+
+    // Recompute the row start column.
+    auto line = document.getLine (docLine);
+    String flat;
+    auto cp = line.getCharPointer();
+    int colCursor = 0;
+    while (! cp.isEmpty())
+    {
+        auto c = cp.getAndAdvance();
+        if (c == '\r' || c == '\n') break;
+        if (c == '\t')
+        {
+            int spaces = spacesPerTab - (colCursor % spacesPerTab);
+            for (int k = 0; k < spaces; ++k) flat += ' ';
+            colCursor += spaces;
+        }
+        else
+        {
+            flat += String::charToString (c);
+            ++colCursor;
+        }
+    }
+
+    const int len = flat.length();
+    int currentRow = 0;
+    int segStart = 0;
+    while (segStart < len && currentRow < row)
+    {
+        int hardEnd = jmin (len, segStart + wrapColumns);
+        if (hardEnd >= len) break;
+
+        int breakAt = -1;
+        auto fp = flat.getCharPointer() + segStart;
+        for (int i = (hardEnd - segStart) - 1; i >= 0; --i)
+        {
+            if (CharacterFunctions::isWhitespace (fp[i]))
+            {
+                breakAt = segStart + i + 1;
+                break;
+            }
+        }
+        if (breakAt <= segStart) breakAt = hardEnd;
+
+        ++currentRow;
+        segStart = breakAt;
+    }
+
+    return targetCol - segStart;
+}
+
+int CodeEditorComponent::getIndexForRowAndColumn (int docLine, int wrapRow, int columnInRow) const
+{
+    if (! softWrapEnabled || wrapColumns <= 0)
+        return columnToIndex (docLine, columnInRow);
+
+    if (docLine < 0 || docLine >= document.getNumLines())
+        return columnToIndex (docLine, columnInRow);
+
+    // Walk to find the column at the start of the requested wrap row.
+    auto line = document.getLine (docLine);
+    String flat;
+    auto cp = line.getCharPointer();
+    int colCursor = 0;
+    while (! cp.isEmpty())
+    {
+        auto c = cp.getAndAdvance();
+        if (c == '\r' || c == '\n') break;
+        if (c == '\t')
+        {
+            int spaces = spacesPerTab - (colCursor % spacesPerTab);
+            for (int k = 0; k < spaces; ++k) flat += ' ';
+            colCursor += spaces;
+        }
+        else
+        {
+            flat += String::charToString (c);
+            ++colCursor;
+        }
+    }
+
+    const int len = flat.length();
+    int currentRow = 0;
+    int segStart = 0;
+    int segEnd = len;
+
+    while (segStart < len)
+    {
+        int hardEnd = jmin (len, segStart + wrapColumns);
+        if (hardEnd >= len)
+        {
+            segEnd = len;
+            if (currentRow == wrapRow) break;
+            ++currentRow;
+            break;
+        }
+
+        int breakAt = -1;
+        auto fp = flat.getCharPointer() + segStart;
+        for (int i = (hardEnd - segStart) - 1; i >= 0; --i)
+        {
+            if (CharacterFunctions::isWhitespace (fp[i]))
+            {
+                breakAt = segStart + i + 1;
+                break;
+            }
+        }
+        if (breakAt <= segStart) breakAt = hardEnd;
+
+        segEnd = breakAt;
+        if (currentRow == wrapRow) break;
+        ++currentRow;
+        segStart = breakAt;
+    }
+
+    const int targetCol = jlimit (segStart, segEnd, segStart + columnInRow);
+    return columnToIndex (docLine, targetCol);
+}
+
+int CodeEditorComponent::countVisualRowsBefore (int docLineExclusive) const
+{
+    if (! softWrapEnabled)
+        return docLineExclusive;
+
+    int total = 0;
+    for (int i = 0; i < docLineExclusive; ++i)
+        total += getNumWrapRowsForLine (i);
+    return total;
+}
+
+int CodeEditorComponent::totalVisualRows() const
+{
+    if (! softWrapEnabled)
+        return document.getNumLines();
+
+    int total = 0;
+    for (int i = 0; i < document.getNumLines(); ++i)
+        total += getNumWrapRowsForLine (i);
+    return jmax (1, total);
+}
+
+int CodeEditorComponent::getVisualRowOffsetFromTop (int docLine, int wrapRow) const
+{
+    int rowsToTop = -firstWrapRowOnLine;
+    for (int i = firstLineOnScreen; i < docLine; ++i)
+        rowsToTop += getNumWrapRowsForLine (i);
+    rowsToTop += wrapRow;
+    return rowsToTop;
+}
+
+void CodeEditorComponent::resolveVisualRowToDocPos (int visualRowFromZero, int& outDocLine, int& outWrapRow) const
+{
+    int rowsLeft = jmax (0, visualRowFromZero);
+    const int total = document.getNumLines();
+    for (int i = 0; i < total; ++i)
+    {
+        const int rows = getNumWrapRowsForLine (i);
+        if (rowsLeft < rows)
+        {
+            outDocLine = i;
+            outWrapRow = rowsLeft;
+            return;
+        }
+        rowsLeft -= rows;
+    }
+    outDocLine = jmax (0, total - 1);
+    outWrapRow = jmax (0, getNumWrapRowsForLine (outDocLine) - 1);
 }
 
 //==============================================================================
