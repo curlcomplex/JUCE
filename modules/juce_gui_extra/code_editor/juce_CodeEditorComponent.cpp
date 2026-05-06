@@ -2083,8 +2083,44 @@ int CodeEditorComponent::indexToColumn (int lineNum, int index) const noexcept
     auto t = line.getCharPointer();
     int col = 0;
 
-    for (int i = 0; i < index; ++i)
+    const Array<AtomicGlyphRun>* runs = atomicGlyphRunsForLine (lineNum);
+    int nextRunIdx = 0;
+
+    int i = 0;
+    while (i < index)
     {
+        if (runs != nullptr && nextRunIdx < runs->size())
+        {
+            const auto& run = runs->getReference (nextRunIdx);
+
+            if (i == run.charStartInLine)
+            {
+                // Index lands inside the atom → snap to atom start. Caret
+                // rendering inside the atom is meaningless (widget overlay
+                // covers it); collapsing to the atom's left edge gives a
+                // consistent visual position.
+                if (index < run.charEndInLine)
+                    return col;
+
+                // Index past the atom → jump in one step.
+                col += run.displayWidthColumns;
+                for (int k = run.charStartInLine; k < run.charEndInLine; ++k)
+                    if (! t.isEmpty()) t.getAndAdvance();
+                i = run.charEndInLine;
+                ++nextRunIdx;
+                continue;
+            }
+
+            // Defensive: caller advanced i past run start without us seeing
+            // (shouldn't happen given monotone walk, but stale state in
+            // pathological cases would deadlock the loop otherwise).
+            if (i > run.charStartInLine)
+            {
+                ++nextRunIdx;
+                continue;
+            }
+        }
+
         if (t.isEmpty())
         {
             jassertfalse;
@@ -2095,6 +2131,8 @@ int CodeEditorComponent::indexToColumn (int lineNum, int index) const noexcept
             ++col;
         else
             col += getTabSize() - (col % getTabSize());
+
+        ++i;
     }
 
     return col;
@@ -2106,8 +2144,41 @@ int CodeEditorComponent::columnToIndex (int lineNum, int column) const noexcept
     auto t = line.getCharPointer();
     int i = 0, col = 0;
 
+    const Array<AtomicGlyphRun>* runs = atomicGlyphRunsForLine (lineNum);
+    int nextRunIdx = 0;
+
     while (! t.isEmpty())
     {
+        // Atomic-run shortcut: if we're at a run start, decide whether the
+        // requested column lands inside or past the atom's display width.
+        // - Inside the atom (column < colAtRunEnd) → snap to run start.
+        //   This is the key hit-test behaviour: clicks inside the widget
+        //   land at the literal's first char, not somewhere mid-glyph.
+        // - Past the atom → step over it (col += displayWidthColumns,
+        //   i jumps to charEnd).
+        if (runs != nullptr && nextRunIdx < runs->size())
+        {
+            const auto& run = runs->getReference (nextRunIdx);
+            if (i == run.charStartInLine)
+            {
+                const int colAtRunEnd = col + run.displayWidthColumns;
+
+                if (column < colAtRunEnd)
+                    return i;
+
+                col = colAtRunEnd;
+                for (int k = run.charStartInLine; k < run.charEndInLine; ++k)
+                    if (! t.isEmpty()) t.getAndAdvance();
+                i = run.charEndInLine;
+                ++nextRunIdx;
+
+                if (col > column)
+                    break;
+
+                continue;
+            }
+        }
+
         if (t.getAndAdvance() != '\t')
             ++col;
         else
@@ -2120,6 +2191,71 @@ int CodeEditorComponent::columnToIndex (int lineNum, int column) const noexcept
     }
 
     return i;
+}
+
+//==============================================================================
+const Array<CodeEditorComponent::AtomicGlyphRun>*
+CodeEditorComponent::atomicGlyphRunsForLine (int docLine) const noexcept
+{
+    if (atomicGlyphRunsByLine.size() == 0)
+        return nullptr;
+
+    if (! atomicGlyphRunsByLine.contains (docLine))
+        return nullptr;
+
+    // Mutable getReference is safe here: we just verified the entry exists,
+    // so no insertion happens. Returning a pointer into the live container
+    // is the only way to avoid a per-lookup Array copy on the hot paint path.
+    return &atomicGlyphRunsByLine.getReference (docLine);
+}
+
+void CodeEditorComponent::setAtomicGlyphRuns (int docLine, const Array<AtomicGlyphRun>& runs)
+{
+    // Reject and skip overlapping or out-of-order entries — sort ascending,
+    // then drop any whose charStart sits inside the previous run's range.
+    Array<AtomicGlyphRun> sorted = runs;
+    std::sort (sorted.begin(), sorted.end(),
+               [] (const AtomicGlyphRun& a, const AtomicGlyphRun& b)
+               { return a.charStartInLine < b.charStartInLine; });
+
+    Array<AtomicGlyphRun> validated;
+    int lastEnd = -1;
+    for (const auto& r : sorted)
+    {
+        if (r.charStartInLine < lastEnd) continue;             // overlap → drop
+        if (r.charEndInLine <= r.charStartInLine) continue;    // empty/inverted → drop
+        if (r.displayWidthColumns < 0) continue;               // negative → drop
+        validated.add (r);
+        lastEnd = r.charEndInLine;
+    }
+
+    if (validated.isEmpty())
+        atomicGlyphRunsByLine.remove (docLine);
+    else
+        atomicGlyphRunsByLine.set (docLine, validated);
+
+    repaint();
+}
+
+void CodeEditorComponent::clearAtomicGlyphRuns()
+{
+    if (atomicGlyphRunsByLine.size() == 0) return;
+    atomicGlyphRunsByLine.clear();
+    repaint();
+}
+
+Array<CodeEditorComponent::AtomicGlyphRun>
+CodeEditorComponent::getAtomicGlyphRuns (int docLine) const
+{
+    if (! atomicGlyphRunsByLine.contains (docLine))
+        return {};
+
+    return atomicGlyphRunsByLine.getReference (docLine);
+}
+
+bool CodeEditorComponent::hasAtomicGlyphRuns() const noexcept
+{
+    return atomicGlyphRunsByLine.size() > 0;
 }
 
 //==============================================================================

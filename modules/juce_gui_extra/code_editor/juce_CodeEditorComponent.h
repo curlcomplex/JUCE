@@ -264,6 +264,47 @@ public:
     bool isSoftWrapEnabled() const noexcept             { return softWrapEnabled; }
 
     //==============================================================================
+    /** A range of source characters that occupies a custom visual width on screen.
+
+        When registered, the editor's column math treats [charStartInLine, charEndInLine)
+        as a single atom occupying displayWidthColumns column-units of horizontal space
+        (instead of the rawCharCount columns it would normally take). Source text is
+        unmodified — the math just lies about visual width. CodeEditorLine::draw skips
+        painting glyphs inside the atom's pixel range, leaving a transparent gap that a
+        client overlay component can paint into.
+
+        Default: no atomic runs registered → byte-identical to upstream behaviour.
+    */
+    struct JUCE_API AtomicGlyphRun
+    {
+        int charStartInLine;     /**< Inclusive char index within docLine. */
+        int charEndInLine;       /**< Exclusive char index within docLine. */
+        int displayWidthColumns; /**< Visual width in fixed-width column units. */
+
+        bool operator== (const AtomicGlyphRun& other) const noexcept
+        {
+            return charStartInLine    == other.charStartInLine
+                && charEndInLine      == other.charEndInLine
+                && displayWidthColumns == other.displayWidthColumns;
+        }
+    };
+
+    /** Registers atomic glyph runs for the given doc line. The list is sorted
+        internally by charStartInLine (ascending); overlapping runs are rejected
+        (later ones dropped). Pass an empty array to clear runs for that line.
+    */
+    void setAtomicGlyphRuns (int docLine, const Array<AtomicGlyphRun>& runs);
+
+    /** Removes all atomic glyph runs from every line. */
+    void clearAtomicGlyphRuns();
+
+    /** Returns the (possibly empty) list of atomic glyph runs registered for docLine. */
+    Array<AtomicGlyphRun> getAtomicGlyphRuns (int docLine) const;
+
+    /** True if any atomic glyph runs are currently registered (any line). */
+    bool hasAtomicGlyphRuns() const noexcept;
+
+    //==============================================================================
     /** Defines a syntax highlighting colour scheme */
     struct JUCE_API  ColourScheme
     {
@@ -514,6 +555,15 @@ private:
     void recomputeWrapColumns();
     void invalidateWrapCache();
     mutable Array<int> wrapRowCountCache; // -1 = uncached; index = doc line
+
+    // Atomic glyph runs: per-line registry of [charStart, charEnd) ranges that
+    // occupy displayWidthColumns column-units instead of (charEnd - charStart).
+    // Empty map = upstream behaviour (no atoms anywhere). Sorted ascending by
+    // charStartInLine within each line; non-overlapping (overlap rejects on set).
+    // mutable: const math methods (indexToColumn / columnToIndex) need read access
+    // via getReference() after a contains() guard — no insertion happens on miss.
+    mutable HashMap<int, Array<AtomicGlyphRun>> atomicGlyphRunsByLine;
+    const Array<AtomicGlyphRun>* atomicGlyphRunsForLine (int docLine) const noexcept;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CodeEditorComponent)
 };
