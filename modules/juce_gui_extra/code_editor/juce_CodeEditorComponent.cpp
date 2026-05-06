@@ -266,19 +266,107 @@ public:
         return result;
     }
 
+    // Append a slice [absStart, absEnd) of source text to `as` while applying
+    // atomic-run rewrites: chars inside an atom are skipped, and at atom-start
+    // displayWidthColumns spaces are inserted instead. Spaces are invisible in
+    // a monospace editor but advance the visible column count by exactly the
+    // expected amount, so subsequent text aligns correctly past the atom.
+    //
+    // `nextRunIdx` is in/out — caller starts at 0 and the helper advances it
+    // as runs are consumed; calling for a later token preserves position.
+    // Returns the number of *visible columns* advanced (raw chars on non-atom
+    // text; displayWidthColumns when crossing an atom).
+    static int appendSliceWithAtomicRewrite (AttributedString& as,
+                                              const String& tokenText,
+                                              int tokenStartChar,
+                                              int sliceStartInToken,
+                                              int sliceEndInToken,
+                                              const Font& fontToUse,
+                                              Colour colour,
+                                              const Array<CodeEditorComponent::AtomicGlyphRun>* runs,
+                                              int& nextRunIdx)
+    {
+        int columnsAdvanced = 0;
+        int posInToken = sliceStartInToken;
+        int sliceCursor = sliceStartInToken;
+
+        while (posInToken < sliceEndInToken)
+        {
+            const int absChar = tokenStartChar + posInToken;
+
+            if (runs != nullptr)
+            {
+                // Discard runs we've already passed (e.g. atom landed in a prior token).
+                while (nextRunIdx < runs->size()
+                        && runs->getReference (nextRunIdx).charEndInLine <= absChar)
+                    ++nextRunIdx;
+
+                if (nextRunIdx < runs->size())
+                {
+                    const auto& run = runs->getReference (nextRunIdx);
+
+                    // Inside an atom that started before this slice — skip char silently.
+                    if (absChar >= run.charStartInLine && absChar < run.charEndInLine)
+                    {
+                        sliceCursor = posInToken + 1;
+                        ++posInToken;
+                        continue;
+                    }
+
+                    // At atom start — flush prefix slice, emit padding spaces.
+                    if (absChar == run.charStartInLine)
+                    {
+                        if (posInToken > sliceCursor)
+                        {
+                            as.append (tokenText.substring (sliceCursor, posInToken),
+                                       fontToUse, colour);
+                            columnsAdvanced += (posInToken - sliceCursor);
+                        }
+
+                        as.append (String::repeatedString (" ", run.displayWidthColumns),
+                                   fontToUse, colour);
+                        columnsAdvanced += run.displayWidthColumns;
+
+                        // Skip atom chars in token text without flushing them.
+                        sliceCursor = posInToken + 1;
+                        ++posInToken;
+                        ++nextRunIdx;
+                        continue;
+                    }
+                }
+            }
+
+            ++posInToken;
+        }
+
+        if (posInToken > sliceCursor)
+        {
+            as.append (tokenText.substring (sliceCursor, posInToken),
+                       fontToUse, colour);
+            columnsAdvanced += (posInToken - sliceCursor);
+        }
+
+        return columnsAdvanced;
+    }
+
     void draw (CodeEditorComponent& owner, Graphics& g, const Font& fontToUse,
                const float rightClip, const float x, const int y,
-               const int lineH, const float characterWidth) const
+               const int lineH, const float characterWidth,
+               int docLine) const
     {
         const int numRows = getNumWrapRows();
+        const Array<CodeEditorComponent::AtomicGlyphRun>* lineRuns
+            = owner.atomicGlyphRunsForLine (docLine);
 
         if (numRows == 1 && wrapSegments.isEmpty())
         {
-            // No wrap mode — original fast path.
+            // No wrap mode — original fast path, with optional atomic rewrite.
             AttributedString as;
             as.setJustification (Justification::centredLeft);
 
             int column = 0;
+            int charPosInLine = 0;
+            int nextRunIdx = 0;
 
             for (auto& token : tokens)
             {
@@ -286,8 +374,23 @@ public:
                 if (tokenX > rightClip)
                     break;
 
-                as.append (token.text.initialSectionNotContaining ("\r\n"), fontToUse, owner.getColourForTokenType (token.tokenType));
-                column += token.length;
+                const auto cleanText = token.text.initialSectionNotContaining ("\r\n");
+                const Colour tokenColour = owner.getColourForTokenType (token.tokenType);
+
+                if (lineRuns == nullptr)
+                {
+                    as.append (cleanText, fontToUse, tokenColour);
+                    column += token.length;
+                }
+                else
+                {
+                    column += appendSliceWithAtomicRewrite (as, cleanText, charPosInLine,
+                                                             0, jmin (cleanText.length(), token.length),
+                                                             fontToUse, tokenColour,
+                                                             lineRuns, nextRunIdx);
+                }
+
+                charPosInLine += token.length;
             }
 
             as.draw (g, { x, (float) y, (float) column * characterWidth + 10.0f, (float) lineH });
@@ -302,6 +405,7 @@ public:
 
             int column = 0;
             int rowDrawColumn = 0;
+            int nextRunIdx = 0;
 
             for (auto& token : tokens)
             {
@@ -320,10 +424,21 @@ public:
 
                     if (startInToken < cleanText.length())
                     {
-                        as.append (cleanText.substring (startInToken,
-                                                        jmin (cleanText.length(), startInToken + lenInToken)),
-                                   fontToUse, owner.getColourForTokenType (token.tokenType));
-                        rowDrawColumn += lenInToken;
+                        if (lineRuns == nullptr)
+                        {
+                            as.append (cleanText.substring (startInToken,
+                                                            jmin (cleanText.length(), startInToken + lenInToken)),
+                                       fontToUse, owner.getColourForTokenType (token.tokenType));
+                            rowDrawColumn += lenInToken;
+                        }
+                        else
+                        {
+                            rowDrawColumn += appendSliceWithAtomicRewrite (
+                                as, cleanText, tokenStart,
+                                startInToken, jmin (cleanText.length(), startInToken + lenInToken),
+                                fontToUse, owner.getColourForTokenType (token.tokenType),
+                                lineRuns, nextRunIdx);
+                        }
                     }
                 }
 
@@ -824,7 +939,8 @@ void CodeEditorComponent::paint (Graphics& g)
         const int lineYBot = yCursor + rows * lineHeight;
 
         if (lineYBot >= 0 && lineYTop <= getHeight())
-            line->draw (*this, g, font, rightClip, x, lineYTop, lineHeight, charWidth);
+            line->draw (*this, g, font, rightClip, x, lineYTop, lineHeight, charWidth,
+                        firstLineOnScreen + i);
 
         yCursor = lineYBot;
         if (yCursor > getHeight()) break;
