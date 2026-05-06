@@ -143,12 +143,30 @@ public:
         }
     };
 
+    // Atom range pre-translated from char-space (where the public API stores it)
+    // into raw column-space (post-tab-expansion), cached here so paint-time
+    // helpers don't have to walk the line text repeatedly.
+    struct AtomicColumnRange
+    {
+        int rawColumnStart;        // inclusive, raw post-tab column
+        int rawColumnEnd;          // exclusive, raw post-tab column
+        int displayWidthColumns;   // visual width
+
+        bool operator== (const AtomicColumnRange& o) const noexcept
+        {
+            return rawColumnStart == o.rawColumnStart
+                && rawColumnEnd == o.rawColumnEnd
+                && displayWidthColumns == o.displayWidthColumns;
+        }
+    };
+
     bool update (CodeDocument& codeDoc, int lineNum,
                  CodeDocument::Iterator& source,
                  CodeTokeniser* tokeniser, const int tabSpaces,
                  const CodeDocument::Position& selStart,
                  const CodeDocument::Position& selEnd,
-                 int wrapColumnsAvailable)
+                 int wrapColumnsAvailable,
+                 const Array<CodeEditorComponent::AtomicGlyphRun>* lineRuns = nullptr)
     {
         Array<SyntaxToken> newTokens;
         newTokens.ensureStorageAllocated (8);
@@ -167,6 +185,23 @@ public:
 
         replaceTabsWithSpaces (newTokens, tabSpaces);
 
+        // Translate atomic runs from char-space → raw column-space (uses line
+        // text + tab settings to walk through the same column math the editor
+        // applies). Cached for use by computeWrapSegments and getHighlightArea.
+        Array<AtomicColumnRange> newAtomColRanges;
+        if (lineRuns != nullptr && ! lineRuns->isEmpty())
+        {
+            auto lineText = codeDoc.getLine (lineNum);
+            for (const auto& r : *lineRuns)
+            {
+                AtomicColumnRange acr;
+                acr.rawColumnStart      = indexToColumn (r.charStartInLine, lineText, tabSpaces);
+                acr.rawColumnEnd        = indexToColumn (r.charEndInLine,   lineText, tabSpaces);
+                acr.displayWidthColumns = r.displayWidthColumns;
+                newAtomColRanges.add (acr);
+            }
+        }
+
         int newHighlightStart = 0;
         int newHighlightEnd = 0;
 
@@ -175,29 +210,34 @@ public:
             auto line = codeDoc.getLine (lineNum);
 
             CodeDocument::Position lineStart (codeDoc, lineNum, 0), lineEnd (codeDoc, lineNum + 1, 0);
-            newHighlightStart = indexToColumn (jmax (0, selStart.getPosition() - lineStart.getPosition()),
-                                               line, tabSpaces);
-            newHighlightEnd = indexToColumn (jmin (lineEnd.getPosition() - lineStart.getPosition(), selEnd.getPosition() - lineStart.getPosition()),
-                                             line, tabSpaces);
+            // Compute highlight columns in DRAWN column-space (atoms expand to
+            // displayWidthColumns) so getHighlightArea draws a rectangle that
+            // visually covers the atom — including the gap pixels under the widget.
+            newHighlightStart = indexToColumnAtomic (jmax (0, selStart.getPosition() - lineStart.getPosition()),
+                                                     line, tabSpaces, lineRuns);
+            newHighlightEnd = indexToColumnAtomic (jmin (lineEnd.getPosition() - lineStart.getPosition(), selEnd.getPosition() - lineStart.getPosition()),
+                                                   line, tabSpaces, lineRuns);
         }
 
         Array<WrapSegment> newSegments;
-        computeWrapSegments (newTokens, wrapColumnsAvailable, newSegments);
+        computeWrapSegments (newTokens, wrapColumnsAvailable, newAtomColRanges, newSegments);
 
         bool segmentsChanged = (newSegments != wrapSegments);
+        bool atomRangesChanged = (newAtomColRanges != atomColumnRanges);
 
         if (newHighlightStart != highlightColumnStart || newHighlightEnd != highlightColumnEnd)
         {
             highlightColumnStart = newHighlightStart;
             highlightColumnEnd = newHighlightEnd;
         }
-        else if (tokens == newTokens && ! segmentsChanged)
+        else if (tokens == newTokens && ! segmentsChanged && ! atomRangesChanged)
         {
             return false;
         }
 
         tokens.swapWith (newTokens);
         wrapSegments.swapWith (newSegments);
+        atomColumnRanges.swapWith (newAtomColRanges);
         return true;
     }
 
@@ -474,10 +514,12 @@ private:
 
     Array<SyntaxToken> tokens;
     Array<WrapSegment> wrapSegments;  // empty = wrap off (single visual row)
+    Array<AtomicColumnRange> atomColumnRanges;  // empty = no atoms on this line
     int highlightColumnStart = 0, highlightColumnEnd = 0;
 
     static void computeWrapSegments (const Array<SyntaxToken>& toks,
                                      int wrapColumnsAvailable,
+                                     const Array<AtomicColumnRange>& atomColRanges,
                                      Array<WrapSegment>& out)
     {
         out.clearQuick();
@@ -505,6 +547,26 @@ private:
         const int len = flat.length();
         int segStart = 0;
 
+        // Atom-safe break: a wrap break must not split an atom range. If
+        // `breakAt` falls strictly inside any atom column range, snap to
+        // atom's rawColumnStart. If that pushes the row before segStart,
+        // fall back to atom's rawColumnEnd (atom belongs to this row, even
+        // if the row exceeds wrapColumnsAvailable visually — atoms are
+        // indivisible).
+        auto snapBreakOutsideAtoms = [&] (int breakAt, int curSegStart) -> int
+        {
+            for (const auto& acr : atomColRanges)
+            {
+                if (breakAt > acr.rawColumnStart && breakAt < acr.rawColumnEnd)
+                {
+                    if (acr.rawColumnStart > curSegStart)
+                        return acr.rawColumnStart;     // break before atom
+                    return acr.rawColumnEnd;           // atom starts at row start; break after
+                }
+            }
+            return breakAt;
+        };
+
         while (segStart < len)
         {
             int hardEnd = jmin (len, segStart + wrapColumnsAvailable);
@@ -529,6 +591,8 @@ private:
 
             if (breakAt <= segStart)
                 breakAt = hardEnd; // char-break fallback
+
+            breakAt = snapBreakOutsideAtoms (breakAt, segStart);
 
             out.add ({ segStart, breakAt });
             segStart = breakAt;
@@ -609,6 +673,60 @@ private:
                 ++col;
             else
                 col += tabSpaces - (col % tabSpaces);
+        }
+
+        return col;
+    }
+
+    // Atom-aware variant: returns column in DRAWN space (atoms expand to
+    // displayWidthColumns). When index lands inside an atom, snaps to the
+    // atom's start column — matches the math primitive in
+    // CodeEditorComponent::indexToColumn (Phase 1 patch).
+    int indexToColumnAtomic (int index, const String& line, int tabSpaces,
+                              const Array<CodeEditorComponent::AtomicGlyphRun>* runs) const noexcept
+    {
+        if (runs == nullptr || runs->isEmpty())
+            return indexToColumn (index, line, tabSpaces);
+
+        jassert (index <= line.length());
+
+        auto t = line.getCharPointer();
+        int col = 0;
+        int nextRunIdx = 0;
+
+        int i = 0;
+        while (i < index)
+        {
+            if (nextRunIdx < runs->size())
+            {
+                const auto& run = runs->getReference (nextRunIdx);
+                if (i == run.charStartInLine)
+                {
+                    // Inside atom → snap to atom start.
+                    if (index < run.charEndInLine)
+                        return col;
+
+                    col += run.displayWidthColumns;
+                    for (int k = run.charStartInLine; k < run.charEndInLine; ++k)
+                        if (! t.isEmpty()) t.getAndAdvance();
+                    i = run.charEndInLine;
+                    ++nextRunIdx;
+                    continue;
+                }
+                if (i > run.charStartInLine)
+                {
+                    ++nextRunIdx;
+                    continue;
+                }
+            }
+
+            if (t.isEmpty()) break;
+
+            if (t.getAndAdvance() != '\t')
+                ++col;
+            else
+                col += tabSpaces - (col % tabSpaces);
+            ++i;
         }
 
         return col;
@@ -1003,9 +1121,11 @@ void CodeEditorComponent::rebuildLineTokens()
 
     for (int i = 0; i < numNeeded; ++i)
     {
-        if (lines.getUnchecked (i)->update (document, firstLineOnScreen + i, source, codeTokeniser,
+        const int docLine = firstLineOnScreen + i;
+        if (lines.getUnchecked (i)->update (document, docLine, source, codeTokeniser,
                                            spacesPerTab, selectionStart, selectionEnd,
-                                           softWrapEnabled ? wrapColumns : 0))
+                                           softWrapEnabled ? wrapColumns : 0,
+                                           atomicGlyphRunsForLine (docLine)))
         {
             minLineToRepaint = jmin (minLineToRepaint, i);
             maxLineToRepaint = jmax (maxLineToRepaint, i);
@@ -2350,6 +2470,8 @@ void CodeEditorComponent::setAtomicGlyphRuns (int docLine, const Array<AtomicGly
     else
         atomicGlyphRunsByLine.set (docLine, validated);
 
+    // Force per-line cached atomColumnRanges + wrapSegments to refresh.
+    rebuildLineTokensAsync();
     repaint();
 }
 
@@ -2357,6 +2479,7 @@ void CodeEditorComponent::clearAtomicGlyphRuns()
 {
     if (atomicGlyphRunsByLine.size() == 0) return;
     atomicGlyphRunsByLine.clear();
+    rebuildLineTokensAsync();
     repaint();
 }
 
