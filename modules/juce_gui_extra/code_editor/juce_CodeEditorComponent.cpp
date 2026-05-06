@@ -367,10 +367,21 @@ public:
                                    fontToUse, colour);
                         columnsAdvanced += run.displayWidthColumns;
 
-                        // Skip atom chars in token text without flushing them.
-                        sliceCursor = posInToken + 1;
-                        ++posInToken;
-                        ++nextRunIdx;
+                        // Skip ALL atom chars in this token (the previous bug
+                        // only skipped one — multi-char literals leaked their
+                        // trailing chars into the AS as visible text past the
+                        // widget gap). Cross-token atoms: if charsToSkipInToken
+                        // < rawCharsInRun, leave nextRunIdx pointing at this
+                        // run so the next token's "Inside an atom" branch can
+                        // continue skipping.
+                        const int rawCharsInRun = run.charEndInLine - run.charStartInLine;
+                        const int absSliceLimit = tokenStartChar + sliceEndInToken;
+                        const int charsToSkipInToken = juce::jmin (rawCharsInRun,
+                                                                    absSliceLimit - absChar);
+                        posInToken += charsToSkipInToken;
+                        sliceCursor = posInToken;
+                        if (charsToSkipInToken == rawCharsInRun)
+                            ++nextRunIdx;
                         continue;
                     }
                 }
