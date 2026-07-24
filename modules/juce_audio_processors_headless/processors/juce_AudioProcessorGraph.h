@@ -323,6 +323,15 @@ public:
     */
     bool addConnection (const Connection&, UpdateKind = UpdateKind::sync);
 
+    /** Adds an ordering-only dependency between two nodes.
+
+        Unlike a Connection this does not create an audio or MIDI route and
+        therefore requires no render buffer. It only constrains the prepared
+        node execution order.
+    */
+    bool addRenderDependency (NodeID source, NodeID destination,
+                              UpdateKind = UpdateKind::sync);
+
     /** Deletes the given connection. */
     bool removeConnection (const Connection&, UpdateKind = UpdateKind::sync);
 

@@ -1046,11 +1046,15 @@ public:
 
     static constexpr auto midiChannelIndex = AudioProcessorGraph::midiChannelIndex;
 
+    using RenderDependencies = std::vector<std::pair<NodeID, NodeID>>;
+
     template <typename FloatType>
-    static SequenceAndLatency build (const Nodes& n, const Connections& c)
+    static SequenceAndLatency build (const Nodes& n,
+                                     const Connections& c,
+                                     const RenderDependencies& dependencies)
     {
         GraphRenderSequence<FloatType> sequence;
-        const RenderSequenceBuilder builder (n, c, sequence);
+        const RenderSequenceBuilder builder (n, c, dependencies, sequence);
         return { std::move (sequence), builder.totalLatency };
     }
 
@@ -1104,9 +1108,17 @@ private:
     void getAllParentsOfNode (const NodeID& child,
                               std::set<NodeID>& parents,
                               const std::map<NodeID, std::set<NodeID>>& otherParents,
-                              const Connections& c)
+                              const Connections& c,
+                              const RenderDependencies& dependencies)
     {
-        for (const auto& parentNode : c.getSourceNodesForDestination (child))
+        auto parentNodes = c.getSourceNodesForDestination (child);
+        for (const auto& dependency : dependencies)
+            if (dependency.second == child
+                && std::find(parentNodes.begin(), parentNodes.end(),
+                             dependency.first) == parentNodes.end())
+                parentNodes.insert(dependency.first);
+
+        for (const auto& parentNode : parentNodes)
         {
             if (parentNode == child)
                 continue;
@@ -1121,12 +1133,16 @@ private:
                     continue;
                 }
 
-                getAllParentsOfNode (parentNode, parents, otherParents, c);
+                getAllParentsOfNode (
+                    parentNode, parents, otherParents, c, dependencies);
             }
         }
     }
 
-    Array<Node*> createOrderedNodeList (const Nodes& n, const Connections& c)
+    Array<Node*> createOrderedNodeList (
+        const Nodes& n,
+        const Connections& c,
+        const RenderDependencies& dependencies)
     {
         Array<Node*> result;
 
@@ -1146,7 +1162,9 @@ private:
             }
 
             result.insert (insertionIndex, node);
-            getAllParentsOfNode (nodeID, nodeParents[node->nodeID], nodeParents, c);
+            getAllParentsOfNode (
+                nodeID, nodeParents[node->nodeID], nodeParents, c,
+                dependencies);
         }
 
         return result;
@@ -1523,8 +1541,11 @@ private:
     }
 
     template <typename RenderSequence>
-    RenderSequenceBuilder (const Nodes& n, const Connections& c, RenderSequence& sequence)
-        : orderedNodes (createOrderedNodeList (n, c))
+    RenderSequenceBuilder (const Nodes& n,
+                           const Connections& c,
+                           const RenderDependencies& dependencies,
+                           RenderSequence& sequence)
+        : orderedNodes (createOrderedNodeList (n, c, dependencies))
     {
         audioBuffers.add (AssignedBuffer::createReadOnlyEmpty()); // first buffer is read-only zeros
         midiBuffers .add (AssignedBuffer::createReadOnlyEmpty());
@@ -1555,10 +1576,15 @@ class RenderSequence
 public:
     using AudioGraphIOProcessor = AudioProcessorGraph::AudioGraphIOProcessor;
 
-    RenderSequence (const PrepareSettings s, const Nodes& n, const Connections& c)
+    using RenderDependencies = RenderSequenceBuilder::RenderDependencies;
+
+    RenderSequence (const PrepareSettings s,
+                    const Nodes& n,
+                    const Connections& c,
+                    const RenderDependencies& dependencies)
         : RenderSequence (s, s.precision == AudioProcessor::ProcessingPrecision::singlePrecision
-                                ? RenderSequenceBuilder::build<float>  (n, c)
-                                : RenderSequenceBuilder::build<double> (n, c))
+                                ? RenderSequenceBuilder::build<float>  (n, c, dependencies)
+                                : RenderSequenceBuilder::build<double> (n, c, dependencies))
     {
     }
 
@@ -1619,11 +1645,20 @@ public:
 */
 class RenderSequenceSignature
 {
-    auto tie() const { return std::tie (settings, connections, nodes); }
+    using RenderDependencies = RenderSequenceBuilder::RenderDependencies;
+
+    auto tie() const
+    {
+        return std::tie (settings, connections, dependencies, nodes);
+    }
 
 public:
-    RenderSequenceSignature (const PrepareSettings s, const Nodes& n, const Connections& c)
-        : settings (s), connections (c), nodes (getNodeMap (n)) {}
+    RenderSequenceSignature (const PrepareSettings s,
+                             const Nodes& n,
+                             const Connections& c,
+                             const RenderDependencies& d)
+        : settings (s), connections (c), dependencies (d),
+          nodes (getNodeMap (n)) {}
 
     bool operator== (const RenderSequenceSignature& other) const { return tie() == other.tie(); }
     bool operator!= (const RenderSequenceSignature& other) const { return tie() != other.tie(); }
@@ -1649,6 +1684,7 @@ private:
 
     PrepareSettings settings;
     Connections connections;
+    RenderDependencies dependencies;
     NodeMap nodes;
 };
 
@@ -1725,6 +1761,7 @@ public:
 
         nodes = Nodes{};
         connections = Connections{};
+        renderDependencies.clear();
         nodeStates.clear();
         topologyChanged (updateKind);
     }
@@ -1763,6 +1800,15 @@ public:
     Node::Ptr removeNode (NodeID nodeID, UpdateKind updateKind)
     {
         connections.disconnectNode (nodeID);
+        renderDependencies.erase (
+            std::remove_if (
+                renderDependencies.begin(), renderDependencies.end(),
+                [nodeID] (const auto& dependency)
+                {
+                    return dependency.first == nodeID
+                        || dependency.second == nodeID;
+                }),
+            renderDependencies.end());
         auto result = nodes.removeNode (nodeID);
         nodeStates.removeNode (nodeID);
         topologyChanged (updateKind);
@@ -1805,6 +1851,26 @@ public:
             return false;
 
         jassert (isConnected (c));
+        topologyChanged (updateKind);
+        return true;
+    }
+
+    bool addRenderDependency (
+        NodeID source, NodeID destination, UpdateKind updateKind)
+    {
+        if (source == destination
+            || nodes.getNodeForId (source) == nullptr
+            || nodes.getNodeForId (destination) == nullptr)
+            return false;
+
+        const auto dependency = std::make_pair (source, destination);
+        if (std::find (renderDependencies.begin(),
+                       renderDependencies.end(),
+                       dependency) != renderDependencies.end())
+            return false;
+
+        renderDependencies.push_back (dependency);
+        std::sort (renderDependencies.begin(), renderDependencies.end());
         topologyChanged (updateKind);
         return true;
     }
@@ -1982,11 +2048,13 @@ private:
             for (const auto node : nodes.getNodes())
                 setParentGraph (node->getProcessor());
 
-            const RenderSequenceSignature newSignature (*newSettings, nodes, connections);
+            const RenderSequenceSignature newSignature (
+                *newSettings, nodes, connections, renderDependencies);
 
             if (std::exchange (lastBuiltSequence, newSignature) != newSignature)
             {
-                auto sequence = std::make_unique<RenderSequence> (*newSettings, nodes, connections);
+                auto sequence = std::make_unique<RenderSequence> (
+                    *newSettings, nodes, connections, renderDependencies);
                 owner->setLatencySamples (sequence->getLatencySamples());
                 renderSequenceExchange.set (std::move (sequence));
             }
@@ -2001,6 +2069,7 @@ private:
     AudioProcessorGraph* owner = nullptr;
     Nodes nodes;
     Connections connections;
+    RenderSequenceBuilder::RenderDependencies renderDependencies;
     NodeStates nodeStates;
     RenderSequenceExchange renderSequenceExchange;
     NodeID lastNodeID;
@@ -2024,6 +2093,7 @@ void AudioProcessorGraph::processBlock (AudioBuffer<float>&  audio, MidiBuffer& 
 void AudioProcessorGraph::processBlock (AudioBuffer<double>& audio, MidiBuffer& midi)                       { return pimpl->processBlock (audio, midi, getPlayHead()); }
 std::vector<AudioProcessorGraph::Connection> AudioProcessorGraph::getConnections() const                    { return pimpl->getConnections(); }
 bool AudioProcessorGraph::addConnection (const Connection& c, UpdateKind updateKind)                        { return pimpl->addConnection (c, updateKind); }
+bool AudioProcessorGraph::addRenderDependency (NodeID source, NodeID destination, UpdateKind updateKind)    { return pimpl->addRenderDependency (source, destination, updateKind); }
 bool AudioProcessorGraph::removeConnection (const Connection& c, UpdateKind updateKind)                     { return pimpl->removeConnection (c, updateKind); }
 void AudioProcessorGraph::prepareToPlay (double sampleRate, int estimatedSamplesPerBlock)                   { return pimpl->prepareToPlay (sampleRate, estimatedSamplesPerBlock); }
 void AudioProcessorGraph::clear (UpdateKind updateKind)                                                     { return pimpl->clear (updateKind); }
