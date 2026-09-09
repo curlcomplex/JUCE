@@ -77,6 +77,10 @@ JUCE_END_IGNORE_WARNINGS_GCC_LIKE
 #include <juce_audio_processors_headless/format_types/juce_AU_Shared.h>
 #include <juce_gui_basics/detail/juce_ComponentPeerHelpers.h>
 
+#ifndef CURLOP_CALLBACK_MIDI_BUFFER_BYTES
+ #define CURLOP_CALLBACK_MIDI_BUFFER_BYTES 2048
+#endif
+
 #if JucePlugin_Enable_ARA
  #include <juce_audio_processors_headless/utilities/ARA/juce_AudioProcessor_ARAExtensions.h>
  #include <ARA_API/ARAAudioUnit.h>
@@ -273,9 +277,13 @@ public:
             audioBuffer.prepare (AudioUnitHelpers::getBusesLayout (juceFilter.get()), (int) GetMaxFramesPerSlice() + 32);
             juceFilter->prepareToPlay (getSampleRate(), (int) GetMaxFramesPerSlice());
 
-            midiEvents.ensureSize (2048);
+            // Desktop AU swaps these backing stores on every callback.
+            // CURLOP's VM callback reassembly writes up to its prepared output
+            // reserve, so both sides must be ready before the real-time path
+            // begins rather than returning the 2 KiB default on alternates.
+            midiEvents.ensureSize (CURLOP_CALLBACK_MIDI_BUFFER_BYTES);
             midiEvents.clear();
-            incomingEvents.ensureSize (2048);
+            incomingEvents.ensureSize (CURLOP_CALLBACK_MIDI_BUFFER_BYTES);
             incomingEvents.clear();
 
             prepared = true;
